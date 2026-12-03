@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { POST } from "../app/api/upstage-generate/route.js";
+import { STRICT_LENGTH_REPAIR_PREFIX } from "../utils/generationHarness.js";
 
 function jsonRequest(body) {
     return new Request("http://localhost/api/upstage-generate", {
@@ -102,9 +103,9 @@ test("Upstage route sends Solar Pro 4 in direct response mode with strict-fact i
     assert.match(requestBody.messages[0].content, /【최우선 지침】[\s\S]*개인별 수행 내용을 기준으로 작성/);
     assert.match(requestBody.messages[0].content, /지침 충돌[\s\S]*설명하지/);
     assert.match(requestBody.messages[0].content, /주의[\s\S]*시스템 오류[\s\S]*재작성 요청/);
-    assert.match(requestBody.messages[0].content, /입력에 없는 새 활동.*측정 방법.*새 사실은 지어내지 않음/);
-    assert.match(requestBody.messages[0].content, /각 활동의 핵심 수행과 지정된 성취 수준을 한 문장 안에 통합/);
-    assert.match(requestBody.messages[0].content, /모든 활동을 최소 한 문장씩 먼저 완성/);
+    assert.match(requestBody.messages[0].content, /키워드에 없는 새 활동, 도구, 결과, 수치는 덧붙이지 않음/);
+    assert.match(requestBody.messages[0].content, /활동별로 입력 순서를 지키고, 구체적인 수행과 성취 수준을 같은 활동에 연결/);
+    assert.match(requestBody.messages[0].content, /분량 보정에서 새 문장만 요청하면 기존 본문을 다시 쓰지 않습니다/);
     assert.match(requestBody.messages[0].content, /검색 자료.*학생이 직접 한 활동의 근거로 삼지 않습니다/);
     assert.match(requestBody.messages[1].content, /^\[최우선 규칙\].*개인별 수행 내용을 기준으로 작성/s);
     assert.match(requestBody.messages[1].content, /\[다시 한번 강조\].*개인별 수행 내용을 기준으로 작성$/s);
@@ -163,74 +164,156 @@ test("Upstage route sends Solar Mini 4.5 with reasoning turned off", async () =>
     assert.equal(requestBody.top_p, undefined);
 });
 
-for (const model of ["solar-pro4", "solar-mini-4-5-preview"]) test(`${model} reviews a record against observations before returning it`, async () => {
-    const originalFetch = globalThis.fetch;
+function mockReviewResponses(t, replies) {
     const originalApiKey = process.env.UPSTAGE_API_KEY;
-    const calls = [];
-    const sourceFacts = ["종이컵과 금속컵의 온도를 비교함."];
     process.env.UPSTAGE_API_KEY = "upstage-test-key";
-    globalThis.fetch = async (_url, options) => {
+    t.after(() => restoreEnv("UPSTAGE_API_KEY", originalApiKey));
+    const calls = [];
+    t.mock.method(globalThis, "fetch", async (_url, options) => {
+        const reply = replies[calls.length];
         calls.push(JSON.parse(options.body));
-        const content = calls.length === 1 ? "금속컵의 온도가 더 빠르게 낮아짐을 확인함." : sourceFacts[0];
-        return Response.json({ choices: [{ message: { content } }] });
-    };
+        assert.notEqual(reply, undefined, "unexpected upstream call");
+        return reply instanceof Response ? reply : Response.json({ choices: [{ message: { content: reply } }] });
+    });
+    return calls;
+}
 
-    try {
-        const response = await POST(jsonRequest({
-            prompt: "비교 활동을 기술하세요. 검색 참고: 금속의 열전도율.",
-            sourceFacts,
-            model,
-            targetChars: 150,
-            strictFacts: true,
-        }));
+for (const model of ["solar-pro4", "solar-mini-4-5-preview"]) test(`${model} applies only the cited sentence edits in order`, async (t) => {
+    const sourceFacts = ["종이컵과 금속컵의 온도를 비교함."];
+    const sentences = [
+        "종이컵과 금속컵의 온도를 비교하고 금속컵이 더 빨리 식는다고 결론을 내림.",
+        "이 모습에서 비교할 대상을 구별하는 이해가 드러남.",
+        "결과를 동료와 토의함.",
+        "비교하는 태도는 현상을 체계적으로 파악하는 바탕이 됨.",
+    ];
+    const draft = sentences.join(" ");
+    const calls = mockReviewResponses(t, [draft, JSON.stringify({ remove: [3], replace: { 1: sourceFacts[0] } })]);
+    const response = await POST(jsonRequest({
+        prompt: "비교 활동을 기술하세요.",
+        sourceFacts,
+        model,
+        targetChars: 300,
+        strictFacts: true,
+    }));
+    const expected = [sourceFacts[0], sentences[1], sentences[3]].join(" ");
 
-        assert.equal(response.status, 200);
-        assert.equal((await response.json()).result, sourceFacts[0]);
-        assert.equal(calls.length, 2);
-        assert.equal(calls[1].model, model);
-        assert.equal(calls[1].reasoning_effort, "none");
-        assert.deepEqual(JSON.parse(calls[1].messages[1].content), {
-            sourceFacts,
-            mustKeep: [],
-            draft: "금속컵의 온도가 더 빠르게 낮아짐을 확인함.",
-        });
-        assert.match(calls[1].messages[0].content, /비교했다는 기록만으로 어느 쪽이 더 빨랐는지/);
-        assert.match(calls[1].messages[0].content, /성취도 평가는 유지/);
-    } finally {
-        globalThis.fetch = originalFetch;
-        restoreEnv("UPSTAGE_API_KEY", originalApiKey);
-    }
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), {
+        result: expected,
+        model,
+        factReview: { draftBytes: Buffer.byteLength(draft), reviewedBytes: Buffer.byteLength(expected), method: "sentences" },
+        reviewedText: expected,
+    });
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].model, model);
+    assert.equal(calls[1].reasoning_effort, "none");
+    assert.deepEqual(JSON.parse(calls[1].messages[1].content), {
+        sourceFacts,
+        mustKeep: [],
+        sentences: sentences.map((text, index) => ({ number: index + 1, text })),
+    });
+    assert.match(calls[1].messages[0].content, /해석·역량·태도·의미·성장 기대 문장은 그대로 둡니다/);
+    assert.match(calls[1].messages[0].content, /방법·절차·준비 과정·산출물도 사실/);
+    assert.match(calls[1].messages[0].content, /분류 기준을 세웠다고 쓰지 않습니다/);
+    assert.match(calls[1].messages[0].content, /검토 결과는 JSON만 출력/);
 });
 
-test("fact review keeps the draft when it deletes grade evaluation phrases", async () => {
-    const originalFetch = globalThis.fetch;
-    const originalApiKey = process.env.UPSTAGE_API_KEY;
-    const calls = [];
-    const draft = "열의 이동 실험에서 온도 변화를 기록하며 관찰 역량이 돋보임. 실험 결과 보고서를 작성하며 연습이 더해지면 향상이 기대됨.";
-    process.env.UPSTAGE_API_KEY = "upstage-test-key";
-    globalThis.fetch = async (_url, options) => {
-        calls.push(JSON.parse(options.body));
-        const content = calls.length === 1 ? draft : "열의 이동 실험에서 온도 변화를 기록하고 실험 결과 보고서를 작성함.";
-        return Response.json({ choices: [{ message: { content } }] });
-    };
+test("a length repair rejects only replacements that lose a grade phrase", async (t) => {
+    const sourceFacts = ["열의 이동 실험에서 온도 변화를 기록함"];
+    const original = "온도 변화를 기록하는 관찰 역량이 돋보임.";
+    const mixed = "온도 변화를 기록하고 실험 결과를 발표하는 수행에서 향상이 기대됨.";
+    const corrected = "온도 변화를 기록하는 수행에서 향상이 기대됨.";
+    const calls = mockReviewResponses(t, [`${original} ${mixed}`, JSON.stringify({
+        remove: [], replace: { 1: "온도를 기록하는 능력이 드러남.", 2: corrected },
+    })]);
+    const response = await POST(jsonRequest({
+        prompt: `${STRICT_LENGTH_REPAIR_PREFIX} 새 역량·태도 문장만 제시하세요.`,
+        sourceFacts,
+        keepTerms: ["돋보", "향상이 기대", "개별 지도"],
+        model: "solar-pro4",
+        targetChars: 300,
+        strictFacts: true,
+    }));
 
-    try {
-        const response = await POST(jsonRequest({
-            prompt: "과세특을 작성하세요.",
-            sourceFacts: ["열의 이동 실험에서 온도 변화를 기록함", "실험 결과 보고서를 작성함"],
-            keepTerms: ["돋보", "향상이 기대", "개별 지도"],
-            model: "solar-pro4",
-            targetChars: 300,
-            strictFacts: true,
-        }));
-        assert.equal(response.status, 200);
-        assert.equal((await response.json()).result, draft);
-        assert.deepEqual(JSON.parse(calls[1].messages[1].content).mustKeep, ["돋보", "향상이 기대"]);
-        assert.match(calls[1].messages[0].content, /mustKeep에 있는 평가 표현은 지우거나 바꾸지 말고/);
-    } finally {
-        globalThis.fetch = originalFetch;
-        restoreEnv("UPSTAGE_API_KEY", originalApiKey);
-    }
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).result, `${original} ${corrected}`);
+    assert.equal(calls.length, 2);
+    assert.doesNotMatch(calls[0].messages[0].content, /의미·성장을 문장에 자연스럽게 엮음/);
+    assert.deepEqual(JSON.parse(calls[1].messages[1].content).mustKeep, ["돋보", "향상이 기대"]);
+    assert.match(calls[1].messages[0].content, /보정 초안도 받은 문장만 대조/);
+});
+
+test("an invalid sentence review invokes one full review", async (t) => {
+    const observed = "영수증을 날짜별로 정리함. 이 모습에서 꼼꼼함이 드러남.";
+    const draft = `${observed} 동료와 회계 장부를 검토함.`;
+    const calls = mockReviewResponses(t, [draft, "invalid JSON", observed]);
+    const response = await POST(jsonRequest({
+        prompt: "행발을 작성하세요.",
+        sourceFacts: ["영수증을 날짜별로 정리함"],
+        strictFacts: true,
+    }));
+
+    assert.equal(response.status, 200);
+    const data = await response.json();
+    assert.equal(data.result, observed);
+    assert.equal(data.factReview.method, "rewrite");
+    assert.equal(calls.length, 3);
+    assert.equal(JSON.parse(calls[2].messages[1].content).draft, draft);
+    assert.match(calls[2].messages[0].content, /한 문단의 교정 본문만 출력/);
+});
+
+test("a replacement that grows the draft sentence falls back to the full review", async (t) => {
+    const draft = "영수증을 날짜별로 정리함. 이러한 모습에서 꼼꼼함이 드러남.";
+    const invalid = JSON.stringify({
+        remove: [], replace: { 1: "영수증을 날짜별로 정리하고 동료와 함께 회계 장부를 검토함." },
+    });
+    const calls = mockReviewResponses(t, [draft, invalid, draft]);
+    const response = await POST(jsonRequest({
+        prompt: "행발을 작성하세요.",
+        sourceFacts: ["영수증을 날짜별로 정리함"],
+        strictFacts: true,
+    }));
+
+    assert.equal(response.status, 200);
+    const data = await response.json();
+    assert.equal(calls.length, 3);
+    assert.equal(data.factReview.method, "rewrite");
+    assert.equal(data.result, "영수증을 날짜별로 정리함. 이 모습에서 꼼꼼함이 드러남.");
+});
+
+test("a failed sentence review keeps the draft if the full review loses over forty percent", async (t) => {
+    const draft = "영수증을 날짜별로 정리함. 이 모습에서 꼼꼼함과 책임감이 드러남. 정확성은 학급에서 신뢰를 쌓는 바탕이 됨.";
+    const calls = mockReviewResponses(t, [draft, new Response(null, { status: 503 }), "영수증을 정리함."]);
+    const warning = t.mock.method(console, "warn", () => {});
+    const response = await POST(jsonRequest({
+        prompt: "행발을 작성하세요.",
+        sourceFacts: ["영수증을 날짜별로 정리함"],
+        strictFacts: true,
+    }));
+
+    assert.equal(response.status, 200);
+    const data = await response.json();
+    assert.equal(data.result, draft);
+    assert.equal(data.factReview.method, "draft");
+    assert.equal(data.reviewedText, undefined);
+    assert.equal(data.factReview.reviewedBytes, Buffer.byteLength(draft));
+    assert.equal(calls.length, 3);
+    assert.match(warning.mock.calls[0].arguments[0], /초안의 60% 미만/);
+});
+
+test("removing all unsupported sentences yields an empty checked candidate for repair", async (t) => {
+    const calls = mockReviewResponses(t, ["발표 대회에서 수상함.", '{"remove":[1],"replace":{}}']);
+    const response = await POST(jsonRequest({
+        prompt: "행발을 작성하세요.",
+        sourceFacts: ["영수증을 날짜별로 정리함"],
+        strictFacts: true,
+    }));
+
+    assert.equal(response.status, 200);
+    const data = await response.json();
+    assert.equal(data.result, "");
+    assert.equal(data.factReview.reviewedBytes, 0);
+    assert.equal(calls.length, 2);
 });
 
 test("Upstage route uses the dedicated polite letter system message for home letters", async () => {
@@ -324,9 +407,12 @@ Target visible length: write 648-677 Korean visible characters for the 1500byte 
     assert.doesNotMatch(userMessage, /1500byte|1275byte|Target visible length/);
     assert.match(userMessage, /본문은 559~571자 정도를 목표/);
     assert.match(userMessage, /글자수나 byte 수치를 직접 계산하거나 출력하지 않음/);
-    assert.match(userMessage, /모든 활동의 핵심 수행과 성취 수준을 한 문장씩 먼저 작성/);
-    assert.match(userMessage, /입력에 명시된 개인별 수행과 관찰 내용을 구체화/);
-    assert.match(userMessage, /분량 목표보다 사실에 맞는 서술을 우선/);
+    assert.match(userMessage, /키워드의 행동.*역량·태도.*의미·성장/);
+    assert.match(userMessage, /문장 안에 자연스럽게 엮고 입력에 적힌 시기와 변화도 반영/);
+    assert.match(userMessage, /모두 다룬 뒤에는 목표보다 짧아도 됨/);
+    assert.doesNotMatch(userMessage, /다른 역량을.*추가/);
+    assert.doesNotMatch(userMessage, /목표에 못 미쳐도 마침/);
+    assert.doesNotMatch(userMessage, /분량 목표보다 사실에 맞는 서술을 우선/);
     assert.match(userMessage, /<출력 형식>/);
 });
 

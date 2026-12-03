@@ -27,5 +27,11 @@ export async function fetchUpstageCompletion({ prompt, additionalInstructions, t
         throw new Error(data.error || `Upstage API 오류 (${response.status})`);
     }
 
+    if (strictFacts && data.factReview) {
+        const { draftBytes, reviewedBytes, method } = data.factReview;
+        console.info(`[사실 대조] 초안=${draftBytes}byte 대조후=${reviewedBytes}byte 방식=${method}`);
+        return { text: data.result || "", reviewedText: data.reviewedText ?? null };
+    }
+
     return data.result || "";
 }

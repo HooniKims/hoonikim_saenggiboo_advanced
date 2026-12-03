@@ -405,7 +405,12 @@ ${useStrictFacts ? "- 등급은 평가의 강도에만 반영하며, 등급만�
         const isLightweight_ = isLightweightModel(model || selectedModel);
         const isUpstage_ = isUpstageModel(model || selectedModel);
         const solarActivityPlan = isUpstage_
-            ? `\n<Solar 다중 활동 작성 순서>\n1. 활동1부터 활동${totalActivities}까지 각각 최소 한 문장씩 입력 순서대로 먼저 작성함.\n2. 각 활동 문장 안에 해당 활동의 핵심 수행과 지정된 성취 수준을 함께 표현함.\n3. 활동별 분량을 ${activityAllocation} 기준으로 균등하게 배분하고 어느 활동도 생략하지 않음.\n4. 모든 활동을 반영한 뒤에만 남은 분량으로 관찰 관점을 추가함.\n5. A/B/C/D/E 문자와 '성취 수준' 같은 내부 라벨은 절대 출력하지 않음.\n`
+            ? `\n<Solar 다중 활동 작성 순서>
+1. ${useStrictFacts ? `활동1부터 활동${totalActivities}까지 입력 순서를 지키며 행동, 역량·태도, 의미·성장을 자연스럽게 연결함.` : `활동1부터 활동${totalActivities}까지 각각 최소 한 문장씩 입력 순서대로 먼저 작성함.`}
+2. ${useStrictFacts ? "성취 수준을 해당 활동의 구체적 수행이나 역량에 연결하고, 평가 문구만 따로 쓰지 않음." : "각 활동 문장 안에 해당 활동의 핵심 수행과 지정된 성취 수준을 함께 표현함."}
+3. 활동별 분량을 ${activityAllocation} 기준으로 균등하게 배분하고 어느 활동도 생략하지 않음.
+4. ${useStrictFacts ? "활동마다 한 일, 드러난 태도, 의미나 성장 가능성까지만 씀. 세 층을 다뤘으면 목표보다 짧아도 됨." : "모든 활동을 반영한 뒤에만 남은 분량으로 관찰 관점을 추가함."}
+5. A/B/C/D/E 문자와 '성취 수준' 같은 내부 라벨은 절대 출력하지 않음.\n`
             : "";
 
         if (isLightweight_) {
@@ -467,8 +472,8 @@ ${solarActivityPlan}
 5. 줄바꿈 없이 하나의 문단으로 작성
 6. 입력된 ${totalActivities}개 활동 내용을 모두 빠짐없이 서술하고, 활동 내용 목록의 순서를 유지하며, ${useStrictFacts ? "입력에 없는 사실은 추가하지 않음" : "입력에 없는 작품명·수상·수치·실험 결과 같은 구체 사실은 추가하지 않음"}
 7. 첫 문장은 반드시 위 <활동 내용>의 활동1 공통 활동으로 시작하고, [이 학생의 개별 활동 내용]이나 검색 보강 자료를 첫 활동처럼 앞세우지 않음
-8. 마지막 문장도 반드시 구체적인 활동 내용이나 학습 과정 서술로 끝냄
-9. '이러한', '이를 통해', '이와 같이', '앞으로', '향후', '결과적으로', '종합적으로', '마지막으로', '끝으로', '마무리하며', '덧붙여', '추가로'로 시작하는 요약/정리/마무리 문장 대신, 활동의 세부 과정이나 탐구 내용을 추가 서술
+8. ${useStrictFacts ? "마지막 문장도 입력 활동에 연결된 역량이나 성장 가능성을 구체적으로 서술함" : "마지막 문장도 반드시 구체적인 활동 내용이나 학습 과정 서술로 끝냄"}
+9. '이러한', '이를 통해', '이와 같이', '앞으로', '향후', '결과적으로', '종합적으로', '마지막으로', '끝으로', '마무리하며', '덧붙여', '추가로'로 시작하는 요약/정리/마무리 문장 대신, ${useStrictFacts ? "입력 활동에서 드러난 역량이나 교과에서 갖는 의미를 서술" : "활동의 세부 과정이나 탐구 내용을 추가 서술"}
 10. 문학작품을 언급할 때는 반드시 작품명(작가명) 형식으로만 표기함. 예: 소나기(황순원), 운수좋은 날(현진건). '황순원의 소나기', '현진건의 운수좋은 날'처럼 쓰지 않음
 11. 활동별 A/B/C/D/E 기준이 있으면 A는 최고 수준의 심화·주도성, B는 안정적 수행·핵심 이해, C는 성실한 참여와 성장 여지, D는 반복적인 안내와 많은 보완, E는 활동 수행의 기본 요건 충족 어려움과 지속적인 지원 필요 중심으로 표현 강도를 구분함
 12. 등급 기호와 라벨은 내부 반영 기준일 뿐이며 [A], (A), A등급, 활동1[A] 같은 표기를 본문에 절대 출력하지 않음
@@ -517,9 +522,9 @@ ${lengthInstruction}
             ? Math.min(650, Math.max(targetChars, Math.ceil(targetBytes / 2.7)))
             : targetChars;
         const minTargetBytes = getMinimumTargetBytes(targetBytes);
-        // '입력한 활동만으로 작성' + Solar Pro 4/Mini: 짧아도 덧붙이지 않고 생성 뒤 입력 사실과 대조함
+        // '입력한 활동만으로 작성' + Solar Pro 4/Mini: 초안과 보정 문장을 각각 입력 사실과 대조함
         const strictFactMode = useStrictFacts && isFactCheckedUpstageModel(selectedModel);
-        const maxRepairAttempts = isUpstageSelected ? (!strictFactMode && targetBytes >= 1500 ? 6 : 4) : 2;
+        const maxRepairAttempts = strictFactMode ? 2 : isUpstageSelected ? (targetBytes >= 1500 ? 6 : 4) : 2;
 
         // 공통 활동을 섞은 뒤에는 선택한 순서를 생성과 검증에 동일하게 적용한다.
         let selectedActivityEntries = shuffleArray(validActivityEntries);
@@ -623,8 +628,8 @@ ${lengthInstruction}
                 })
                 : await generateWithSilentValidation({
                     prompt,
-                    acceptLengthOnlyResult: !isUpstageSelected || strictFactMode,
-                    preserveTextOnLengthRepair: isUpstageSelected && !strictFactMode,
+                    acceptLengthOnlyResult: !isUpstageSelected,
+                    preserveTextOnLengthRepair: isUpstageSelected,
                     preferBestCandidateOnFailure: isUpstageSelected,
                     stripExpandedGradeLabels: isUpstageSelected,
                     requiredContentGroups: solarRequiredContentGroups,

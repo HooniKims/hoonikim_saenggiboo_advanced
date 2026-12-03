@@ -59,7 +59,7 @@ test("letter prompt and system message ban direct 해보세요-style advice", ()
     assert.doesNotMatch(source, /가져 보시기 바랍니다/);
 });
 
-test("all generation pages fill the length by default and accept short factual records only when strict facts are checked", () => {
+test("all generation pages run length repair for Upstage, including strict factual records", () => {
     for (const relativePath of [
         "app/gwasetuk/page.js",
         "app/club/page.js",
@@ -71,7 +71,8 @@ test("all generation pages fill the length by default and accept short factual r
         assert.match(source, /preserveTextOnLengthRepair:\s*isUpstageSelected/);
         assert.match(source, /stripExpandedGradeLabels:\s*isUpstageSelected/);
         if (relativePath !== "app/letter/page.js") {
-            assert.match(source, /acceptLengthOnlyResult:\s*!isUpstageSelected\s*\|\|\s*strictFactMode/);
+            assert.match(source, /acceptLengthOnlyResult:\s*!isUpstageSelected,/);
+            assert.match(source, /preserveTextOnLengthRepair:\s*isUpstageSelected,/);
             assert.match(source, /const strictFactMode = useStrictFacts && isFactCheckedUpstageModel\(selectedModel\);/);
             assert.match(source, /<StrictFactsToggle checked=\{useStrictFacts\} onChange=\{setUseStrictFacts\} \/>/);
             assert.match(source, /useState\(false\); \/\/ 입력한 활동 내용만으로 작성/);
@@ -85,13 +86,14 @@ test("all generation pages fill the length by default and accept short factual r
     }
 });
 
-test("record generation pages give Solar extra repair attempts without changing other models", () => {
+test("record generation pages cap strict Solar repairs at two and keep the default retry budgets", () => {
     for (const relativePath of ["app/club/page.js", "app/behavior/page.js"]) {
         const source = readPage(relativePath);
-        assert.match(source, /generateWithSilentValidation\(\{[\s\S]*?maxRepairAttempts:\s*isUpstageSelected\s*\?\s*4\s*:\s*2/);
+        assert.match(source, /const maxRepairAttempts = isUpstageSelected && !strictFactMode \? 4 : 2;/);
+        assert.match(source, /generateWithSilentValidation\(\{[\s\S]*?\n\s+maxRepairAttempts,/);
     }
     const subject = readPage("app/gwasetuk/page.js");
-    assert.match(subject, /const maxRepairAttempts = isUpstageSelected \? \(!strictFactMode && targetBytes >= 1500 \? 6 : 4\) : 2;/);
+    assert.match(subject, /const maxRepairAttempts = strictFactMode \? 2 : isUpstageSelected \? \(targetBytes >= 1500 \? 6 : 4\) : 2;/);
     assert.match(subject, /generateWithSilentValidation\(\{[\s\S]*?\n\s+maxRepairAttempts,/);
 });
 

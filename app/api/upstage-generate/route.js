@@ -1,6 +1,7 @@
 import { getLetterSystemMessage, getStandardSystemMessage } from "../../../utils/streamFetch.js";
-import { finalizeGeneratedText } from "../../../utils/generationHarness.js";
-import { getExpansionFrameworkGuideline } from "../../../utils/textProcessor.js";
+import { finalizeGeneratedText, STRICT_LENGTH_REPAIR_PREFIX } from "../../../utils/generationHarness.js";
+import { getExpansionFrameworkGuideline, getUtf8ByteLength } from "../../../utils/textProcessor.js";
+import { splitJudgeSentences } from "../../../utils/repetitionJudge.js";
 
 const DEFAULT_UPSTAGE_API_URL = "https://api.upstage.ai/v1/chat/completions";
 const DEFAULT_UPSTAGE_MODEL = "solar-pro4";
@@ -43,13 +44,28 @@ const OUTPUT_ONLY_INSTRUCTION = `【출력 원칙】
 - 활동이 여러 개이면 각 활동의 핵심 수행과 지정된 성취 수준을 한 문장 안에 통합하고, 입력 순서대로 모든 활동을 최소 한 문장씩 먼저 완성합니다.
 - 앞 활동만 길게 확장하지 말고 전체 활동에 분량을 균등하게 배분하며, 모든 활동을 반영한 뒤 남은 분량에서만 관찰 관점을 추가합니다.
 - 같은 활동을 다시 쓸 때는 앞에 없던 새 관찰을 담고 이미 쓴 내용을 다른 말로 되풀이하지 않으며, 입력에 없는 사실인 작품명, 수상, 기관, 수치, 도구, 실험 결과, 점수 같은 검증 불가능한 구체 사실은 만들지 않습니다.`;
-// 입력한 활동만으로 작성(체크 시): 입력 사실만 쓰고 분량보다 사실을 우선한다.
+// 체크 시 입력 사실과 그 사실에 근거한 해석을 쓴다.
 const STRICT_FACTS_OUTPUT_ONLY_INSTRUCTION = `【출력 원칙】
 - 지침 충돌을 설명하지 말고 최우선 지침을 적용한 최종 본문만 출력합니다.
 - '주의', '시스템 오류', '재작성 요청', '사용자 추가 지침' 같은 메타 설명을 출력하지 않습니다.
 - 개인별 활동 내용이 있으면 그 수행, 역할, 관찰 단서를 우선 활용해 구체화합니다.
-- 활동이 여러 개이면 각 활동의 핵심 수행과 지정된 성취 수준을 한 문장 안에 통합하고, 입력 순서대로 모든 활동을 최소 한 문장씩 먼저 완성합니다.
+- 전체 본문은 활동별로 입력 순서를 지키고, 구체적인 수행과 성취 수준을 같은 활동에 연결합니다. 분량 보정에서 새 문장만 요청하면 기존 본문을 다시 쓰지 않습니다.
 - 검색 자료는 배경 설명에만 활용합니다. 검색 자료, 예시, 성취 수준 설명, 이전 초안에 등장한 내용을 학생이 직접 한 활동의 근거로 삼지 않습니다.`;
+
+const FACT_REVIEW_RULES = `관찰 기록과 초안을 대조하세요.
+- 문장마다 학생이 무엇을 했는지, 어떤 일이 실제로 일어났는지를 가리키는 절을 찾고 sourceFacts에서 각각의 근거를 확인하세요. 입력에 없는 행동·장면·도구·결과·협력·기간·횟수를 단정한 부분만 바로잡으세요. ‘…하는 과정에서’, ‘…하는 모습을 통해’에 포함된 행동과 ‘스스로’, ‘빠짐없이’, ‘차분히’, ‘매번’ 같은 행동 수식도 확인하세요.
+- ‘자료 비교’에서 차이를 살피는 태도는 유지하세요. 동료와 검토하거나 기준별 표를 만들었다는 말은 기록에 있을 때만 유지하세요. ‘사전교육에 참여함’은 구체적인 교육 내용을 익혔다는 근거가 되지 않습니다.
+- 방법·절차·준비 과정·산출물도 사실입니다. ‘수집·정리’만 입력되면 필요한 정보를 선별해 표로 배열했다거나 분류 기준을 세웠다고 쓰지 않습니다. ‘발표’만으로 발표 자료 구성, 청중을 고려한 준비, 대상별 전략 제시를 인정하지 않습니다. ‘꾸준히 공부함’만으로 스스로 학습 계획을 세우거나 점검했다고 쓰지 않습니다.
+- ‘습관이 자리 잡음’, ‘안목으로 확장됨’, ‘책임감이 단단해짐’처럼 이미 일어난 변화를 단정한 절은 기록에 변화가 있는지 확인하세요. 강점에 근거한 앞으로의 가능성이나 기대는 그대로 두세요.
+- 기록으로 뒷받침되는 행동, 시기와 변화는 빠뜨리지 마세요. 연결된 해석·역량·태도·의미·성장 기대 문장은 그대로 둡니다. mustKeep에 있는 평가 표현도 원래 문장에 유지하세요.
+- 보정 초안도 받은 문장만 대조하세요. 새 문장이나 사실은 추가하지 마세요.`;
+const SENTENCE_REVIEW_INSTRUCTION = `${FACT_REVIEW_RULES}
+번호가 붙은 각 문장을 따로 판단하세요. 고칠 부분이 있는 문장 번호만 JSON에 넣으세요.
+- replace에는 근거 없는 절만 빼고 나머지를 그대로 둔 한 문장을 넣으세요. 필요한 연결 어미만 고치고 원문보다 길게 쓰거나 표현을 새로 붙이지 마세요.
+- 근거 없는 부분을 빼면 문장이 성립하지 않을 때만 remove에 번호를 넣으세요.
+- 문장 번호는 1부터 시작합니다. 검토 결과는 JSON만 출력하세요. 형식은 {"remove":[번호], "replace":{"번호":"고친 문장"}}입니다. 고칠 문장이 없으면 {"remove":[], "replace":{}}를 출력하세요.`;
+const FULL_REVIEW_INSTRUCTION = `${FACT_REVIEW_RULES}
+근거가 없는 절을 삭제하고 남은 문장을 원래 순서대로 유지하세요. 한 문단의 교정 본문만 출력하세요.`;
 
 function getConfiguredMaxTokens(model) {
     if (model === "solar-pro4" || model === "solar-pro4-260806") return MODEL_MAX_TOKENS[model];
@@ -115,7 +131,7 @@ async function fetchWithTimeoutRetry(url, options, timeoutMs) {
     throw new Error("Upstage API 재시도에 실패했습니다.");
 }
 
-function buildSystemMessage(additionalInstructions, outputType = "record", strictFacts = false) {
+function buildSystemMessage(additionalInstructions, outputType = "record", strictFacts = false, additionsOnly = false) {
     let systemMessage = outputType === "letter"
         ? getLetterSystemMessage()
         : getStandardSystemMessage(strictFacts);
@@ -128,7 +144,7 @@ function buildSystemMessage(additionalInstructions, outputType = "record", stric
             : `\n\n【최우선 지침】\n아래 사용자 추가 지침은 기본 작성 규칙보다 우선합니다. 충돌 시 사용자 추가 지침을 우선 적용하세요.\n${additionalInstructions.trim()}`;
     }
 
-    return strictFacts ? `${systemMessage}\n\n${getExpansionFrameworkGuideline(true)}` : systemMessage;
+    return strictFacts && !additionsOnly ? `${systemMessage}\n\n${getExpansionFrameworkGuideline(true)}` : systemMessage;
 }
 
 function normalizeSolarPrompt(prompt, targetChars, strictFacts, outputType) {
@@ -152,8 +168,9 @@ function normalizeSolarPrompt(prompt, targetChars, strictFacts, outputType) {
         ? `<분량 지침>
 - 본문은 ${minChars}~${preferredMaxChars}자 정도를 목표로 충분히 구체적으로 작성함.
 - 글자수나 byte 수치를 직접 계산하거나 출력하지 않음.
-- 여러 활동이 입력되면 모든 활동의 핵심 수행과 성취 수준을 한 문장씩 먼저 작성함.
-- 분량이 남으면 입력에 명시된 개인별 수행과 관찰 내용을 구체화함. 자료가 적으면 분량 목표보다 사실에 맞는 서술을 우선함.
+- 키워드의 행동, 역량·태도, 의미·성장을 문장 안에 자연스럽게 엮고 입력에 적힌 시기와 변화도 반영함.
+- 평가는 구체적인 수행이나 역량에 붙임. 평가나 성장 전망에 입력에 없는 작업 방법, 준비 과정, 산출물, 이미 일어난 변화를 넣지 않음.
+- 키워드가 적어도 한 일, 드러난 태도, 의미나 성장 가능성을 모두 다룬 뒤에는 목표보다 짧아도 됨. 새 행동이나 같은 말로 분량을 채우지 않음.
 - 모든 문장은 완전한 종결어미와 마침표로 끝냄.`
         : `<분량 지침>
 - 본문은 ${minChars}~${preferredMaxChars}자 정도를 목표로 충분히 구체적으로 작성함.
@@ -200,22 +217,13 @@ function extractContent(data) {
     return (content || "").trim();
 }
 
-async function callUpstage({ prompt, additionalInstructions, targetChars, model, outputType, review, strictFacts = false }) {
+async function callUpstage({ prompt, additionalInstructions, targetChars, model, outputType, review, reviewInstruction, strictFacts = false }) {
     const config = getUpstageConfig(model);
     const messages = review ? [
-        {
-            role: "system",
-            content: `학교생활기록부 초안의 사실관계를 교정하세요.
-- 초안의 행동, 방법, 결과, 기간을 관찰 기록과 절 단위로 대조하세요. 근거가 없는 부분만 삭제하거나 기록과 일치하게 고치세요. 비교했다는 기록만으로 어느 쪽이 더 빨랐는지, 얼마나 달랐는지, 어떤 원인을 찾아냈는지 단정하지 마세요. 한 번의 관찰을 반복된 행동이나 한 해 동안의 변화로 쓰지 마세요.
-- 관찰 기록이 짧은 키워드로만 되어 있으면 키워드가 직접 가리키는 행동과 느낀 점을 문장으로 풀어 쓴 부분은 근거가 있는 것으로 보고 유지하세요. 키워드에 없는 다른 활동, 도구, 결과, 협력 장면은 근거가 없는 것으로 보세요.
-- '수행이 돋보임', '이해가 뛰어남', '연습이 더해지면 향상이 기대됨'처럼 새로운 행동이나 결과를 주장하지 않는 성취도 평가는 유지하세요. 근거 없는 행동에 평가가 붙어 있으면 평가를 버리지 말고 기록에 있는 해당 활동에 연결하세요.
-- mustKeep에 있는 평가 표현은 지우거나 바꾸지 말고 초안에서 붙어 있던 활동 문장 안에 그대로 남기세요.
-- 초안에서 근거가 있는 표현과 활동의 순서를 유지하세요. 여러 활동을 한 문장에 나열하는 식으로 합치지 말고 활동별 문장을 유지하세요. 관찰 사실을 전부 나열하는 문장으로 바꾸지 마세요. 추가 지침은 사실을 바꾸지 않는 범위에서 지키세요.
-- 현재형 명사 종결어미와 마침표를 사용하고 한 문단의 교정 본문만 출력하세요. 입력 사실을 늘리거나 권장 분량에 맞추려 하지 마세요.`,
-        },
+        { role: "system", content: reviewInstruction },
         { role: "user", content: JSON.stringify(review) },
     ] : [
-        { role: "system", content: buildSystemMessage(additionalInstructions, outputType, strictFacts) },
+        { role: "system", content: buildSystemMessage(additionalInstructions, outputType, strictFacts, strictFacts && prompt.startsWith(STRICT_LENGTH_REPAIR_PREFIX)) },
         { role: "user", content: buildUserMessage(prompt, additionalInstructions, targetChars, strictFacts, outputType) },
     ];
     const requestBody = {
@@ -249,11 +257,74 @@ async function callUpstage({ prompt, additionalInstructions, targetChars, model,
     return { response, data, model: config.model };
 }
 
+function splitReviewSentences(text) {
+    return splitJudgeSentences(text.replace(/([.!?])(?=[가-힣])/g, "$1 "));
+}
+
+function applySentenceReview(draft, sentences, reviewText, mustKeep) {
+    const decision = JSON.parse(reviewText);
+    const removals = decision?.remove;
+    const replacements = decision?.replace;
+    if (!Array.isArray(removals) || !replacements || typeof replacements !== "object" || Array.isArray(replacements)) {
+        return null;
+    }
+
+    const isSentenceNumber = (number) => Number.isInteger(number) && number >= 1 && number <= sentences.length;
+    if (!removals.every(isSentenceNumber)) return null;
+    const removed = new Set(removals);
+    const edits = new Map();
+    for (const [key, replacement] of Object.entries(replacements)) {
+        const number = Number(key);
+        if (String(number) !== key || !isSentenceNumber(number) || removed.has(number)
+            || typeof replacement !== "string" || splitReviewSentences(replacement).length !== 1) {
+            return null;
+        }
+        const original = sentences[number - 1];
+        if (mustKeep.some((term) => original.includes(term) && !replacement.includes(term))) continue;
+        if (getUtf8ByteLength(replacement.trim()) > getUtf8ByteLength(original)) return null;
+        edits.set(number, replacement.trim());
+    }
+    if (!removed.size && !edits.size) return draft;
+    return sentences
+        .flatMap((sentence, index) => removed.has(index + 1) ? [] : [edits.get(index + 1) ?? sentence])
+        .join(" ");
+}
+
+async function reviewRecordDraft({ model, draft, sourceFacts, additionalInstructions, mustKeep }) {
+    const sentences = splitReviewSentences(draft);
+    try {
+        const checked = await callUpstage({
+            model,
+            reviewInstruction: SENTENCE_REVIEW_INSTRUCTION,
+            review: { sourceFacts, mustKeep, sentences: sentences.map((text, index) => ({ number: index + 1, text })) },
+        });
+        if (checked.response.ok) {
+            const content = applySentenceReview(draft, sentences, extractContent(checked.data), mustKeep);
+            if (content !== null) return { content, method: "sentences" };
+        }
+    } catch {
+        // 문장 판정 응답을 사용할 수 없으면 전체 교정으로 한 번 대체한다.
+    }
+
+    const fallback = await callUpstage({
+        model,
+        reviewInstruction: FULL_REVIEW_INSTRUCTION,
+        review: { sourceFacts, additionalInstructions, mustKeep, draft },
+    });
+    const content = fallback.response.ok ? extractContent(fallback.data) : "";
+    if (!content) return null;
+    if (getUtf8ByteLength(content) < getUtf8ByteLength(draft) * 0.6) {
+        console.warn("[사실 대조] 전체 교정 결과가 초안의 60% 미만이라 초안을 사용함");
+        return { content: draft, method: "draft" };
+    }
+    return { content, method: "rewrite" };
+}
+
 export async function POST(req) {
     try {
         const body = await req.json();
         const { prompt, additionalInstructions, targetChars, outputType = "record" } = body;
-        // '입력한 활동만으로 작성'을 체크했을 때만 사실 우선 지침과 사실 대조를 적용한다.
+        // '입력한 활동만으로 작성'을 체크했을 때만 근거 제한과 사실 대조를 적용한다.
         const strictFacts = body.strictFacts === true;
         const requestedModel = String(body.model || "").trim();
         if (requestedModel && !SELECTABLE_UPSTAGE_MODEL_IDS.has(requestedModel)) {
@@ -307,6 +378,7 @@ export async function POST(req) {
         const sourceFacts = Array.isArray(body.sourceFacts)
             ? body.sourceFacts.filter((fact) => typeof fact === "string" && fact.trim())
             : [];
+        let factReview;
         if (strictFacts && FACT_CHECKED_MODEL_IDS.has(model) && outputType === "record" && sourceFacts.length) {
             // 성취도 평가 표현(예: 돋보임, 향상이 기대됨)은 사실 대조에서 지워지면 안 된다.
             const keepTerms = Array.isArray(body.keepTerms)
@@ -314,26 +386,33 @@ export async function POST(req) {
                 : [];
             const draft = content;
             const mustKeep = keepTerms.filter((term) => draft.includes(term));
-            const checked = await callUpstage({
+            const checked = await reviewRecordDraft({
                 model,
-                review: { sourceFacts, additionalInstructions, mustKeep, draft },
+                draft,
+                sourceFacts,
+                additionalInstructions,
+                mustKeep,
             });
-            const reviewed = checked.response.ok ? extractContent(checked.data) : "";
-            if (!reviewed) {
+            if (!checked) {
                 return Response.json({ error: "Solar가 초안의 사실관계를 확인하지 못했습니다. 다시 생성해 주세요." }, { status: 502 });
             }
-            const lostTerms = mustKeep.filter((term) => !reviewed.includes(term));
-            if (lostTerms.length) {
-                console.warn(`[사실 대조] 평가 표현이 지워져 대조 전 초안을 사용함: ${lostTerms.join(", ")}`);
-            }
-            content = lostTerms.length ? draft : reviewed;
+            content = checked.content;
+            factReview = {
+                draftBytes: getUtf8ByteLength(draft),
+                reviewedBytes: getUtf8ByteLength(content),
+                method: checked.method,
+            };
         }
 
-        const result = finalizeGeneratedText(content, targetChars, 0, outputType);
-        if (!result) {
+        const text = strictFacts && outputType === "record"
+            ? content.replace(/(^|[.!?]\s*)이러한\s+/g, "$1이 ")
+            : content;
+        const result = finalizeGeneratedText(text, targetChars, 0, outputType);
+        if (!result && !factReview) {
             return Response.json({ error: "Upstage API 응답에서 생성 본문을 찾지 못했습니다." }, { status: 502 });
         }
-        return Response.json({ result, model });
+        const reviewedText = factReview && factReview.method !== "draft" ? content : undefined;
+        return Response.json({ result, model, factReview, reviewedText });
     } catch (error) {
         return Response.json({ error: `서버 오류: ${error.message}` }, { status: 500 });
     }

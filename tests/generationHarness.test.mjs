@@ -819,7 +819,7 @@ test("buildRepairPrompt preserves source facts without exposing framework labels
     assert.match(prompt, /새 사실.*지어내지/);
 });
 
-test("buildRepairPrompt only adds unused facts from the original input when strict facts are checked", () => {
+test("strict length repair proposes only missing interpretations and growth tied to the input", () => {
     // Given
     const issues = [{ code: "under_min_bytes", message: "목표 byte 미달" }];
 
@@ -827,7 +827,9 @@ test("buildRepairPrompt only adds unused facts from the original input when stri
     const prompt = buildRepairPrompt({
         text: "토론에서 근거를 비교함.",
         issues,
-        sourcePrompt: "토론 활동을 기록하세요. 개인별 활동: 반론 근거 표를 만들어 발표함.",
+        sourcePrompt: "토론 활동을 기록하세요. 좋은 예시: 토론 대회에서 수상함.",
+        lengthRepairFacts: "토론에서 근거를 비교함",
+        missingLayers: [{ keyword: "근거를 비교함", layer: "attitude" }],
         targetChars: 300,
         minTargetBytes: 600,
         maxTargetBytes: 700,
@@ -837,11 +839,13 @@ test("buildRepairPrompt only adds unused facts from the original input when stri
     });
 
     // Then
-    assert.match(prompt, /원래 입력에 있고 기존 본문에서 아직 다루지 않은 관찰 사실/);
-    assert.match(prompt, /수정할 글과 검색 자료는 학생의 수행을 입증하는 근거로 사용하지 않음/);
-    assert.doesNotMatch(prompt, /창작/);
-    assert.match(prompt, /개인별 활동.*우선 활용.*구체화/);
-    assert.match(prompt, /작품명.*수상.*기관.*점수.*수치/);
+    assert.match(prompt, /빠진 층.*태도·역량 또는 의미·성장 가능성만 새 문장으로 제시/);
+    assert.match(prompt, /기존 행동이나 평가를 다시 쓰지 않음/);
+    assert.match(prompt, /작품명.*도구.*결과.*발표나 협력.*반복이나 기간을 추가하지 않음/);
+    assert.match(prompt, /\[빠진 층\]\n- 근거를 비교함: 드러난 태도·역량/);
+    assert.match(prompt, /빠진 층을 보완한 뒤에는 목표보다 짧아도 됨/);
+    assert.match(prompt, /\[원래 입력\]\n토론에서 근거를 비교함/);
+    assert.doesNotMatch(prompt, /창작|토론 대회|좋은 예시/);
 });
 
 test("buildRepairPrompt allows grounded creative detail by default to fill the length", () => {
@@ -1122,6 +1126,155 @@ test("generateWithSilentValidation retries before returning final output when le
     assert.equal(calls, 2);
     assert.equal(result.acceptedWithValidationWarning, true);
     assert.deepEqual(result.validation.issues.map((issue) => issue.code), ["under_min_bytes"]);
+});
+
+test("strict length repair keeps the longest reviewed text if a later repair fails", async () => {
+    const action = "친구의 고민을 끝까지 들어 줌.";
+    const interpretation = "친구의 마음을 살피는 공감 능력이 드러남.";
+    const prompts = [];
+    const result = await generateWithSilentValidation({
+        prompt: "행동특성을 작성하세요.",
+        lengthRepairFacts: "친구 고민 끝까지 들어 줌",
+        mode: "record",
+        strictFacts: true,
+        acceptLengthOnlyResult: false,
+        preserveTextOnLengthRepair: true,
+        preferBestCandidateOnFailure: true,
+        minTargetBytes: 765,
+        maxTargetBytes: 900,
+        maxRepairAttempts: 2,
+        checkRepetition: async (text, options) => options?.sourceFacts
+            ? { missingLayers: [{ keyword: "친구 고민", layer: text.includes(interpretation) ? "meaning" : "attitude" }] }
+            : { pairs: [] },
+        generateOnce: async (prompt, { attempt }) => {
+            prompts.push(prompt);
+            if (attempt === 0) return action;
+            if (attempt === 1) return interpretation;
+            throw new Error("Solar 사실 대조 실패");
+        },
+    });
+
+    assert.equal(result.attempts, 3);
+    assert.match(prompts[1], /친구 고민: 드러난 태도·역량/);
+    assert.ok(prompts[2].includes(interpretation));
+    assert.equal(result.text, `${action} ${interpretation}`);
+    assert.equal(result.acceptedWithLengthWarning, true);
+});
+
+test("strict review keeps the longest candidate after removing repeated sentences", async () => {
+    const reviewedText = "학급 회계를 맡아 영수증을 날짜별로 정리함. 기록을 관리하는 데 필요한 정확성과 책임감을 보임. 친구의 고민을 끝까지 들어 주며 상대를 존중하는 태도를 보임.";
+    const shortText = reviewedText.split(". ")[0] + ".";
+    const repeated = " 회계 담당으로서 영수증을 날짜마다 맞추어 정리하는 일을 함.";
+    const result = await generateWithSilentValidation({
+        prompt: "행발 원본",
+        targetChars: 350,
+        minTargetBytes: 765,
+        maxTargetBytes: 900,
+        acceptLengthOnlyResult: false,
+        preferBestCandidateOnFailure: true,
+        strictFacts: true,
+        maxRepairAttempts: 1,
+        checkRepetition: async (text) => {
+            if (!text.includes(repeated)) return { pairs: [] };
+            const count = text.split(". ").length;
+            return { pairs: [[1, count]] };
+        },
+        generateOnce: async (_, { attempt }) => attempt === 0
+            ? { text: shortText, reviewedText: reviewedText + repeated }
+            : { text: shortText, reviewedText: shortText },
+    });
+
+    assert.equal(result.attempts, 2);
+    assert.equal(result.text, reviewedText);
+    assert.deepEqual(result.validation.issues.map(({ code }) => code), ["under_min_bytes"]);
+});
+
+test("strict length repair stops while short when all layers remain after repetition cleanup", async () => {
+    const text = "영수증을 날짜별로 정리하며 꼼꼼한 태도를 보임. 기록은 학급 회계의 신뢰를 높이는 데 도움이 됨.";
+    const repeated = " 영수증을 날짜마다 빠짐없이 정리하는 꼼꼼함을 보임.";
+    let attempts = 0;
+    let checkedText;
+    const result = await generateWithSilentValidation({
+        prompt: "행발 원본",
+        lengthRepairFacts: "영수증 날짜별 정리",
+        targetChars: 350,
+        minTargetBytes: 765,
+        maxTargetBytes: 900,
+        acceptLengthOnlyResult: false,
+        preserveTextOnLengthRepair: true,
+        strictFacts: true,
+        maxRepairAttempts: 2,
+        checkRepetition: async (candidate, options) => {
+            if (!options?.sourceFacts) return { pairs: [[1, 3]] };
+            checkedText = candidate;
+            return { missingLayers: [] };
+        },
+        generateOnce: async () => {
+            attempts += 1;
+            return { text: text + repeated, reviewedText: text + repeated };
+        },
+    });
+
+    assert.equal(attempts, 1);
+    assert.equal(checkedText, text);
+    assert.equal(result.text, text);
+    assert.deepEqual(result.validation.issues.map(({ code }) => code), ["under_min_bytes"]);
+});
+
+test("strict fact-reviewed generation refuses an unchecked-only candidate", async () => {
+    await assert.rejects(generateWithSilentValidation({
+        prompt: "행발 원본",
+        strictFacts: true,
+        minTargetChars: 0,
+        maxRepairAttempts: 0,
+        generateOnce: async () => ({ text: "활동에 적극적으로 참여함.", reviewedText: null }),
+    }), /사실 대조와 검증을 통과한 본문/);
+});
+
+test("strict style retries keep the longer reviewed candidate and leave the default validator unchanged", async () => {
+    const reviewedText = "자료를 비교하는 정확성이 드러남. 친구의 설명을 끝까지 듣는 태도가 드러남. 다양한 관점을 존중하는 태도가 드러남.";
+    const revised = "자료를 비교하며 차이를 정확히 살피는 모습을 보임.";
+    const result = await generateWithSilentValidation({
+        prompt: "행발 원본",
+        targetChars: 350,
+        minTargetBytes: 1,
+        maxTargetBytes: 900,
+        acceptLengthOnlyResult: false,
+        preserveTextOnLengthRepair: true,
+        strictFacts: true,
+        maxRepairAttempts: 2,
+        generateOnce: async (prompt, { attempt }) => {
+            if (attempt === 0) return { text: reviewedText, reviewedText };
+            assert.match(prompt, /같은 상투 구절 반복/);
+            assert.doesNotMatch(prompt, /기존 본문은 시스템이 유지합니다/);
+            return { text: revised, reviewedText: revised };
+        },
+    });
+
+    assert.equal(result.attempts, 2);
+    assert.equal(result.text, reviewedText);
+    assert.deepEqual(result.validation.issues.map(({ code }) => code), ["repeated_stock_phrase"]);
+    assert.equal(validateGeneratedText(reviewedText, { minTargetChars: 0 }).ok, true);
+});
+
+test("strict review excludes full text that exceeds a hard limit and an unchecked fallback", async () => {
+    const text = "친구의 고민을 끝까지 들어 줌.";
+    const overLimit = text + " " + "공동체에서 신뢰를 높이는 경청의 태도를 보임. ".repeat(4).trim();
+    const result = await generateWithSilentValidation({
+        prompt: "행발 원본",
+        targetChars: 350,
+        minTargetBytes: 85,
+        maxTargetBytes: 110,
+        acceptLengthOnlyResult: false,
+        strictFacts: true,
+        maxRepairAttempts: 1,
+        generateOnce: async (_, { attempt }) => attempt === 0
+            ? { text, reviewedText: overLimit }
+            : { text: "친구의 고민을 끝까지 들어 주며 관계에서 마음을 편히 표현할 수 있는 분위기를 만드는 데 도움을 줌.", reviewedText: null },
+    });
+
+    assert.equal(result.text, text);
+    assert.ok(Buffer.byteLength(result.text) <= 110);
 });
 
 test("generateWithSilentValidation returns generated text when repairs still leave validation warnings", async () => {

@@ -1,8 +1,11 @@
 import {
     REPETITION_JUDGE_MIN_SENTENCES,
     REPETITION_JUDGE_MODEL,
+    buildMissingLayerMessages,
     buildRepetitionJudgeMessages,
     describeRepetitionPairs,
+    getLayerKeywords,
+    parseMissingLayers,
     parseRepetitionPairs,
     splitJudgeSentences,
 } from "../../../utils/repetitionJudge.js";
@@ -16,8 +19,10 @@ export async function POST(req) {
     try {
         const body = await req.json();
         const sentences = splitJudgeSentences(body?.text);
+        const sourceFacts = typeof body?.sourceFacts === "string" ? body.sourceFacts.trim() : "";
+        const keywords = getLayerKeywords(sourceFacts);
         const apiKey = process.env.UPSTAGE_API_KEY?.trim() || "";
-        if (!apiKey || sentences.length < REPETITION_JUDGE_MIN_SENTENCES) {
+        if (!apiKey || sentences.length < (sourceFacts ? 1 : REPETITION_JUDGE_MIN_SENTENCES)) {
             return Response.json({ pairs: [], detail: "" });
         }
 
@@ -30,9 +35,9 @@ export async function POST(req) {
                 headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
                 body: JSON.stringify({
                     model: REPETITION_JUDGE_MODEL,
-                    messages: buildRepetitionJudgeMessages(sentences),
+                    messages: sourceFacts ? buildMissingLayerMessages(sentences, keywords) : buildRepetitionJudgeMessages(sentences),
                     temperature: 0,
-                    max_tokens: 512,
+                    max_tokens: sourceFacts ? 2048 : 512,
                     reasoning_effort: "none",
                     stream: false,
                 }),
@@ -45,7 +50,9 @@ export async function POST(req) {
             return Response.json({ pairs: [], detail: "", skipped: `upstage ${response.status}` });
         }
         const data = await response.json();
-        const pairs = parseRepetitionPairs(data?.choices?.[0]?.message?.content, sentences.length);
+        const content = data?.choices?.[0]?.message?.content;
+        if (sourceFacts) return Response.json({ missingLayers: parseMissingLayers(content, keywords, sentences.length) });
+        const pairs = parseRepetitionPairs(content, sentences.length);
         return Response.json({ pairs, detail: describeRepetitionPairs(pairs, sentences) });
     } catch (error) {
         return Response.json({ pairs: [], detail: "", skipped: error?.message || "error" });

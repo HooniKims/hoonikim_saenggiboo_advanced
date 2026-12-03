@@ -41,8 +41,10 @@ const RECORD_MISSING_PERIOD_GLOBAL_PATTERN = new RegExp(`(${RECORD_SENTENCE_BOUN
 const LETTER_MISSING_PERIOD_GLOBAL_PATTERN = new RegExp(`(${LETTER_ENDINGS})(?![.!?])\\s+(?=[가-힣A-Za-z0-9"'“”‘’(])`, "g");
 const MAX_CHARS = 650;
 const INITIALISM_PERIOD_MARKER = "\uE000";
-const NON_BLOCKING_GENERATION_ISSUE_CODES = new Set(["under_min_chars", "under_min_bytes"]);
+const LENGTH_SHORTFALL_ISSUE_CODES = new Set(["under_min_chars", "under_min_bytes"]);
+const NON_BLOCKING_GENERATION_ISSUE_CODES = new Set([...LENGTH_SHORTFALL_ISSUE_CODES, "repeated_stock_phrase"]);
 const NON_BLOCKING_LETTER_ISSUE_CODES = new Set(["under_min_chars", "under_min_bytes"]);
+const STRICT_STOCK_PHRASES = ["이 모습에서", "바탕이 됨", "기대됨", "드러남"];
 const LETTER_ADVICE_DOMAIN_PATTERNS = [
     { name: "학업", pattern: /(학업|학습|배움|공부|계획)/ },
     { name: "건강", pattern: /(건강|생활\s*리듬|휴식|몸과\s*마음|신체\s*리듬)/ },
@@ -87,6 +89,9 @@ const ISSUE_LABELS = {
     prompt_leak: "작성 지시문이 본문에 섞임",
     list_or_title: "목록/제목 형식 포함",
     incomplete_sentence: "문장 종결 불완전",
+    repeated_sentence: "같은 문장 반복",
+    repeated_stock_phrase: "같은 상투 구절 반복",
+    fact_review_unavailable: "사실 대조 결과 없음",
     sentence_spacing: "문장 마침표/띄어쓰기 오류",
     grade_label: "등급 기호 출력",
     grade_tone_mismatch: "활동별 성취 수준 표현 불일치",
@@ -272,6 +277,54 @@ function hasOnlyNonBlockingGenerationIssues(issues, mode = "record") {
     return issues.length > 0 && issues.every((issue) => nonBlockingIssueCodes.has(issue.code));
 }
 
+function isEligibleCandidate(validation, mode) {
+    return validation.ok || hasOnlyNonBlockingGenerationIssues(validation.issues, mode);
+}
+
+function hasOnlyLengthShortfall(issues) {
+    return issues.length > 0 && issues.every(({ code }) => LENGTH_SHORTFALL_ISSUE_CODES.has(code));
+}
+
+async function cleanRecordCandidate(text, validationOptions, checkRepetition) {
+    const { mode, strictFacts } = validationOptions;
+    const validation = validateGeneratedText(text, validationOptions);
+    const canCheckRepetition = mode === "record" && (isEligibleCandidate(validation, mode)
+        || (strictFacts && validation.issues.every(({ code }) =>
+            code === "repeated_sentence" || NON_BLOCKING_GENERATION_ISSUE_CODES.has(code))));
+    if (canCheckRepetition) {
+        const cleaned = await removeRepeatedSentences(text, checkRepetition);
+        if (cleaned !== text) {
+            const cleanedValidation = validateGeneratedText(cleaned, validationOptions);
+            if (isEligibleCandidate(cleanedValidation, mode)) {
+                return { text: cleaned, validation: cleanedValidation, removedRepetition: true };
+            }
+            // 활동이나 성취 표현이 빠지면 원래 본문을 유지한다.
+            console.info("[반복 정리] 지우면 필수 내용이 빠져 지우지 않음");
+        }
+    }
+    return { text, validation, removedRepetition: false };
+}
+
+async function checkMissingLayers(text, sourceFacts, checkRepetition) {
+    if (!sourceFacts || typeof checkRepetition !== "function") return null;
+    try {
+        const result = await checkRepetition(text, { sourceFacts });
+        return Array.isArray(result?.missingLayers) ? result.missingLayers : null;
+    } catch {
+        return null;
+    }
+}
+
+function getReviewedResult(candidate, attempts) {
+    return {
+        text: candidate.text,
+        validation: candidate.validation,
+        attempts,
+        repaired: attempts > 1,
+        ...(candidate.validation.ok ? {} : { acceptedWithValidationWarning: true }),
+    };
+}
+
 function isBetterGeneratedCandidate(candidate, currentBest, minTargetBytes, mode) {
     if (!currentBest) return true;
     const nonBlockingIssueCodes = mode === "letter"
@@ -450,6 +503,7 @@ export function validateGeneratedText(text, options = {}) {
         requiredAdviceDomains = false,
         requiredContentGroups = [],
         activityToneRules = [],
+        strictFacts = false,
     } = options;
     const source = String(text || "");
     const trimmed = source.trim();
@@ -544,6 +598,14 @@ export function validateGeneratedText(text, options = {}) {
         for (const violation of getGradeToneViolations(trimmed, getActivityToneRules(activityToneRules))) {
             addIssue(issues, "grade_tone_mismatch", violation);
         }
+        if (strictFacts) {
+            const sentences = splitCompleteSentences(normalizeSpaces(trimmed));
+            if (new Set(sentences).size !== sentences.length) addIssue(issues, "repeated_sentence");
+            for (const phrase of STRICT_STOCK_PHRASES) {
+                const count = trimmed.split(phrase).length - 1;
+                if (count >= 3) addIssue(issues, "repeated_stock_phrase", `‘${phrase}’ ${count}회`);
+            }
+        }
     }
 
     if (mode === "letter" && LETTER_DIRECT_ADVICE_PATTERN.test(trimmed)) {
@@ -580,7 +642,9 @@ export function validateGeneratedText(text, options = {}) {
     };
 }
 
-export function buildRepairPrompt({ text, issues, sourcePrompt = "", lengthRepairFacts = "", targetChars, maxTargetBytes = 0, minTargetBytes = 0, minTargetChars = 0, mode = "record", forbiddenTerms = [], requiredTerms = [], requiredContentGroups = [], bannedTerms = [], activityToneRules = [], preserveTextOnLengthRepair = false, strictFacts = false, privateTerms = [] }) {
+export const STRICT_LENGTH_REPAIR_PREFIX = "아래 글은 내부 규칙 검증에서 실패했습니다. 기존 본문은 시스템이 유지합니다.";
+
+export function buildRepairPrompt({ text, issues, sourcePrompt = "", lengthRepairFacts = "", missingLayers = [], targetChars, maxTargetBytes = 0, minTargetBytes = 0, minTargetChars = 0, mode = "record", forbiddenTerms = [], requiredTerms = [], requiredContentGroups = [], bannedTerms = [], activityToneRules = [], preserveTextOnLengthRepair = false, strictFacts = false, privateTerms = [] }) {
     const maxAllowed = clampTargetChars(targetChars);
     const minAllowed = Math.max(0, Math.min(Math.floor(Number(minTargetChars) || 0), maxAllowed));
     const minAllowedBytes = Math.max(0, Math.floor(Number(minTargetBytes) || 0));
@@ -592,8 +656,30 @@ export function buildRepairPrompt({ text, issues, sourcePrompt = "", lengthRepai
     const isLengthShortfall = issueCodes.has("under_min_bytes") || issueCodes.has("under_min_chars");
     const hasMissingRequiredContent = issueCodes.has("missing_required_content") || issueCodes.has("activity_order");
     const shouldPreserveShortfallText = mode === "record" && preserveTextOnLengthRepair
-        && isLengthShortfall
+        && isLengthShortfall && !issueCodes.has("repeated_stock_phrase")
         && hasOnlyNonBlockingGenerationIssues(issues, mode);
+    if (shouldPreserveShortfallText && strictFacts) {
+        const requestedLayers = missingLayers.map(({ keyword, layer }) =>
+            `- ${keyword}: ${layer === "attitude" ? "드러난 태도·역량" : "의미·성장 가능성"}`,
+        ).join("\n");
+        return redactForbiddenTerms(`${STRICT_LENGTH_REPAIR_PREFIX}
+아래 [빠진 층]에 나열된 태도·역량 또는 의미·성장 가능성만 새 문장으로 제시하세요. 같은 키워드의 두 층은 한 문장에 묶어도 됩니다.
+- 관련 활동을 짧게 명시해 평가를 연결하고 문장의 시작과 끝을 다르게 구성함. 지정된 성취 수준을 지킴.
+- 기존 본문까지 합쳐 ‘이 모습에서’, ‘바탕이 됨’, ‘기대됨’, ‘드러남’은 각각 두 번을 넘기지 않음. 평가 문구만 따로 쓰지 않음.
+- 입력에 없는 작업 방법·절차·준비 과정·산출물이나 실제로 생긴 변화를 덧붙이지 않음. 성장 전망은 가능성으로 씀. 기존 행동이나 평가를 다시 쓰지 않음.
+- 입력에 없는 새 활동, 장면, 작품명, 수상, 기관, 점수, 수치, 도구, 결과, 발표나 협력, 반복이나 기간을 추가하지 않음.
+- 빠진 층을 보완한 뒤에는 목표보다 짧아도 됨. 새 행동이나 같은 말로 분량을 채우지 않음.
+- 학생 이름, 과목명, 동아리명, 등급 기호 없이 현재형 명사 종결어미와 마침표로 끝나는 새 문장만 출력함.
+
+[빠진 층]
+${requestedLayers}
+
+[원래 입력]
+${lengthRepairFacts || sourcePrompt}
+
+[기존 본문]
+${text}`, privateTerms);
+    }
     if (shouldPreserveShortfallText && lengthRepairFacts) {
         const sentenceCount = Math.min(8, Math.max(3, Math.ceil(missingBytes / 100) + 2));
         const sentenceLength = Math.min(55, Math.max(16, Math.floor((remainingBytes || 130) / 3)));
@@ -602,7 +688,7 @@ export function buildRepairPrompt({ text, issues, sourcePrompt = "", lengthRepai
 - 원래 입력의 활동 안에서 아직 쓰지 않은 관찰만 한 문장에 하나씩 제안함. 같은 결과를 바꿔 말하거나 본문을 처음부터 다시 쓰지 않음.
 - 활동마다 이미 쓴 관찰을 확인한 뒤, 서로 다른 준비 방법, 판단 근거, 피드백 반영, 작업 방법, 다음 관찰 등에서 고름.
 - 해당 활동을 알 수 있는 핵심어를 쓰고, 지정된 성취 수준과 모순되는 평가나 같은 평가 문구를 덧붙이지 않음.
-- ${strictFacts ? "입력에 명시된 사실만 사용함." : "입력의 범위에서 세부 과정을 보완하되 새 수치, 점수, 기관, 실험 결과를 단정하지 않음."}
+- 입력의 범위에서 세부 과정을 보완하되 새 수치, 점수, 기관, 실험 결과를 단정하지 않음.
 - 학생 이름, 과목명, 동아리명 같은 고유명사와 등급 기호를 쓰지 않음.
 - 각 문장을 현재형 명사 종결어미와 마침표로 끝냄. 번호나 제목 없이 새 문장만 출력함.
 
@@ -645,7 +731,7 @@ ${problems}`, privateTerms);
         }
         : getByteTargetVisibleRange(maxAllowed, minAllowedBytes);
     const lengthSubject = shouldPreserveShortfallText ? "the new sentences only" : `the ${maxAllowedBytes || maxAllowed}byte setting`;
-    const byteShortfallText = minAllowedBytes > 0 && missingBytes > 0
+    const byteShortfallText = !strictFacts && minAllowedBytes > 0 && missingBytes > 0
         ? `\n[Byte shortfall]\n- Current bytes: ${currentBytes}byte\n- Missing bytes: ${missingBytes}byte\n- Write ${visibleRange.min}-${visibleRange.max} Korean visible characters for ${lengthSubject}.\n- Add enough concrete Korean content while staying under ${maxAllowedBytes || maxAllowed}byte.${shouldPreserveShortfallText && maxAllowedBytes ? ` The new text alone has a ${remainingBytes}byte budget.` : ""}\n`
         : "";
     const issueText = `${(issues || [])
@@ -685,19 +771,17 @@ ${problems}`, privateTerms);
     const sentenceSpacingInstruction = "\n- 문장이 끝나면 반드시 마침표(.)를 찍고 한 칸 띄움. 마지막 문장은 마침표(.)를 찍고 바로 종료";
 
     const shortfallRewriteInstruction = shouldPreserveShortfallText
-        ? strictFacts
-            ? `기존 본문은 시스템이 유지합니다. 기존 본문을 다시 출력하거나 요약하지 말고, 아래 원래 입력에 있고 기존 본문에서 아직 다루지 않은 관찰 사실이 있으면 이를 담아 뒤에 추가할 새 문장만 반환하세요.`
-            : `기존 본문은 시스템이 유지합니다. 기존 본문을 다시 출력하거나 요약하지 말고, 핵심 키워드의 다른 관찰 관점과 성취 수준을 담아 뒤에 추가할 새 문장만 반환하세요.`
+        ? `기존 본문은 시스템이 유지합니다. 기존 본문을 다시 출력하거나 요약하지 말고, 핵심 키워드의 다른 관찰 관점과 성취 수준을 담아 뒤에 추가할 새 문장만 반환하세요.`
         : hasMissingRequiredContent
             ? "누락된 활동이 뒤에서 잘리지 않도록 기존 글을 그대로 이어 붙이지 말고, 모든 필수 활동에 분량을 균등하게 나누어 전체 본문을 다시 작성하세요. 첫 문장을 공통 활동1로 시작하고 나머지 공통 활동을 입력 순서대로 서술하세요."
         : mode === "letter"
             ? "기존 조언을 반복하지 말고, 각 조언에 서로 다른 구체적 실천 방법을 담아 전체 본문을 다시 작성하세요."
             : "의미는 유지하되 규칙에 맞게 다시 작성하세요.";
 
-    // 기본은 분량을 채우도록 창작·보완을 허용하고, '입력한 활동만으로 작성'을 체크하면 입력 사실만 쓴다.
     const expansionRules = strictFacts
         ? `- 원래 입력에 있는 사실을 근거로 수정함. 수정할 글과 검색 자료는 학생의 수행을 입증하는 근거로 사용하지 않음
-- 분량을 늘리려고 같은 사실을 반복하거나 입력에 없는 작품명, 수상, 기관, 점수, 수치, 도구, 실험 결과를 넣지 않음. 입력이 적으면 분량 목표보다 사실에 맞는 서술을 우선함`
+- 행동, 드러난 태도, 의미·성장까지만 다양한 문장 짜임으로 연결함. 같은 상투 구절은 각각 두 번 이하로 씀
+- 분량을 늘리려고 같은 사실을 반복하거나 입력에 없는 활동, 작품명, 수상, 기관, 점수, 수치, 도구, 결과를 넣지 않음`
         : preserveTextOnLengthRepair
             ? `- 분량이 부족하면 핵심 키워드의 의미 범위 안에서 동기, 수행 과정, 사고 수준, 참여 태도, 피드백 반영을 자연스럽게 창작·보완하고 성취 수준을 구체화함
 - 같은 활동을 다시 쓸 때는 앞에서 쓰지 않은 새 관찰(동기, 방법, 어려움과 해결, 변화, 배운 점)을 담고, 이미 쓴 내용을 다른 말로 되풀이하지 않음
@@ -718,9 +802,11 @@ ${problems}`, privateTerms);
         : sourcePrompt;
     const lengthRule = shouldPreserveShortfallText
         ? `추가할 새 문장만 ${missingBytes || 1}byte 정도 작성함. 기존 본문의 시작·활동 순서·분량은 이미 작성된 전체 본문에 적용되며 새 문장마다 다시 적용하지 않음. 한 활동을 덧붙일 때 그 활동의 핵심어를 새 문장 안에 명시함. 새 문장마다 준비 방법, 어려움을 다룬 방법, 검토한 근거 등 기존에 없는 관찰을 하나씩 담음.`
-        : maxAllowedBytes > 0 && minAllowedBytes > 0
-            ? `${minAllowedBytes}byte 이상 ${maxAllowedBytes}byte 이하를 반드시 맞춤`
-            : minAllowedBytes > 0 ? `${minAllowedBytes}byte 이상을 반드시 채움` : "선택한 글자수 제한에 충분히 가깝게 작성";
+        : strictFacts
+            ? `${maxAllowedBytes ? `${maxAllowedBytes}byte 이하로 쓰고, ` : ""}입력에서 풀어낼 수 있는 내용만 서술함`
+            : maxAllowedBytes > 0 && minAllowedBytes > 0
+                ? `${minAllowedBytes}byte 이상 ${maxAllowedBytes}byte 이하를 반드시 맞춤`
+                : minAllowedBytes > 0 ? `${minAllowedBytes}byte 이상을 반드시 채움` : "선택한 글자수 제한에 충분히 가깝게 작성";
 
     return redactForbiddenTerms(`아래 글은 내부 규칙 검증에서 실패했습니다. ${shortfallRewriteInstruction}
 
@@ -729,7 +815,7 @@ ${issueText || "- 규칙 위반"}
 
 [수정 규칙]
 - ${lengthRule}
-${shouldPreserveShortfallText ? "" : `- ${minAllowed > 0 ? `${minAllowed}자 이상 ${maxAllowed}자 이하로 작성` : `${maxAllowed}자 이하로 작성`}`}
+${shouldPreserveShortfallText ? "" : `- ${!strictFacts && minAllowed > 0 ? `${minAllowed}자 이상 ${maxAllowed}자 이하로 작성` : `${maxAllowed}자 이하로 작성`}`}
 ${shouldPreserveShortfallText ? "- 기존 본문과 겹치지 않는 새 관찰 문장만 작성해 부족한 분량을 보충함" : ""}
 ${expansionRules}
 - 원래 작성 조건에 개인별 활동 내용이 있으면 그 수행, 역할, 관찰 단서를 우선 활용해 구체화함
@@ -820,9 +906,11 @@ function sanitizeByRules(text, options = {}) {
     }
 
     if (mode === "record") {
+        result = result.replace(RECORD_GRADE_LABEL_GLOBAL_PATTERN, "");
+        if (stripExpandedGradeLabels) {
+            result = result.replace(/(^|\s)[A-E]\s*성취\s*수준(?:에\s*따라|을\s*적용해|으로)?\s*/g, "$1");
+        }
         result = result
-            .replace(RECORD_GRADE_LABEL_GLOBAL_PATTERN, "")
-            .replace(stripExpandedGradeLabels ? /(^|\s)[A-E]\s*성취\s*수준(?:에\s*따라|을\s*적용해|으로)?\s*/g : /$^/, "$1")
             .replace(/(^|\s)(수행|참여|준비|조정)(?=\s+(?!(?:결과|과정|기간|내용|능력|단계|방법|모습|방식|시|장면|전|중|태도|후))[가-힣]|[.!?]|$)/g, "$1$2함")
             .replace(/(^|\s)(강화|구성|분류|분석|발전|발표|비교|수행|조사|조정|제안|점검|정리|제작|준비|증대|증진|참여|탐구|토의|향상|확산)(?=[.!?]?$)/g, "$1$2함")
             .replace(/드러낸다(?=\.|\s+[가-힣])/g, "드러냄")
@@ -898,17 +986,22 @@ function splitCompleteSentences(text) {
         .filter(Boolean);
 }
 
-function appendNewSentences(base, rawText, validationOptions, sanitizeOptions) {
+function appendNewSentences(base, rawText, validationOptions, sanitizeOptions, preserveReviewedSentences = false) {
     const { mode } = validationOptions;
     const sentences = splitCompleteSentences(base);
-    const additions = splitCompleteSentences(finalizeGeneratedText(rawText, MAX_CHARS, 0, mode, sanitizeOptions))
+    const formatted = preserveReviewedSentences
+        ? formatSentenceSpacing(normalizeSpaces(rawText), mode)
+        : finalizeGeneratedText(rawText, MAX_CHARS, 0, mode, sanitizeOptions);
+    const additions = splitCompleteSentences(formatted)
         .map((sentence) => sentence
             .replace(/\*\*/g, "")
             .replace(/^\s*(?:[-•*·▪]+|\(?\d+[.)]|(?:후보|문장)\s*\d*\s*[:：.)]?)\s*/, "")
             .trim())
         .filter(Boolean);
     for (const sentence of additions) {
-        if (sentences.some((existing) => getBigramSimilarity(existing, sentence) >= REPEATED_SENTENCE_REMOVAL_RATIO)) {
+        if (preserveReviewedSentences
+            ? sentences.includes(sentence)
+            : sentences.some((existing) => getBigramSimilarity(existing, sentence) >= REPEATED_SENTENCE_REMOVAL_RATIO)) {
             continue;
         }
         const candidate = [...sentences, sentence].join(" ");
@@ -1121,14 +1214,18 @@ export async function generateWithSilentValidation({
     let nextPrompt = mode === "record" ? redactForbiddenTerms(prompt, privateTerms) : prompt;
     let lastText = "";
     let lastValidation = null;
+    let lastReviewed = false;
     let bestCandidate = null;
     let lengthOnlyBest = null;
+    let longestReviewed = null;
+    let requiresFactReview = false;
+    let lastLayerCheck = null;
     const hasByteTarget = Number(minTargetBytes) > 0 || Number(maxTargetBytes) > 0;
     const effectiveMinTargetChars = minTargetChars ?? (hasByteTarget ? 0 : getMinimumTargetChars(targetChars));
     const validationOptions = {
         forbiddenTerms, maxTargetBytes, minTargetBytes, minTargetChars: effectiveMinTargetChars,
         mode, targetChars, requiredTerms, bannedTerms, requiredAdviceDomains,
-        requiredContentGroups, activityToneRules,
+        requiredContentGroups, activityToneRules, strictFacts,
     };
     const letterRepairOptions = {
         mode, requiredTerms, targetChars, maxTargetBytes, minTargetBytes,
@@ -1136,19 +1233,42 @@ export async function generateWithSilentValidation({
         skipLengthPadding: preserveTextOnLengthRepair,
     };
 
+    const rememberReviewed = (candidate) => {
+        if (!isEligibleCandidate(candidate.validation, mode)) return 0;
+        const bytes = getUtf8ByteLength(candidate.text);
+        if (!longestReviewed || bytes > getUtf8ByteLength(longestReviewed.text)) longestReviewed = candidate;
+        return bytes;
+    };
+
     for (let attempt = 0; attempt <= maxRepairAttempts; attempt += 1) {
-        const rawText = await generateOnce(nextPrompt, {
-            attempt,
-            previousText: lastText,
-            previousValidation: lastValidation,
-        });
+        const previousIssues = lastValidation?.issues || [];
         const shouldAppendLengthRepair = mode === "record" && preserveTextOnLengthRepair
             && attempt > 0
             && lastText
-            && hasOnlyNonBlockingGenerationIssues(lastValidation?.issues || [], mode);
+            && hasOnlyLengthShortfall(previousIssues);
+        let output;
+        try {
+            output = await generateOnce(nextPrompt, {
+                attempt,
+                previousText: lastText,
+                previousValidation: lastValidation,
+            });
+        } catch (error) {
+            if (longestReviewed) {
+                console.warn(`[내부 검증] 보정 실패로 앞선 사실 대조 후보 사용: ${error.message}`);
+                return getReviewedResult(longestReviewed, attempt + 1);
+            }
+            if (!strictFacts || !shouldAppendLengthRepair || !lengthOnlyBest) throw error;
+            console.warn(`[내부 검증] 분량 보정 실패로 앞선 결과 사용: ${error.message}`);
+            return { ...lengthOnlyBest, attempts: attempt + 1, repaired: attempt > 1, acceptedWithLengthWarning: true };
+        }
+        const rawText = typeof output === "string" ? output : output?.text || "";
+        if (strictFacts && output && typeof output === "object") requiresFactReview = true;
+        const reviewedText = strictFacts && typeof output?.reviewedText === "string" ? output.reviewedText : null;
+        const isReviewed = reviewedText !== null && (!shouldAppendLengthRepair || lastReviewed);
         const sanitizeOptions = { bannedTerms, forbiddenTerms, requiredTerms, stripExpandedGradeLabels };
         let text = shouldAppendLengthRepair
-            ? appendNewSentences(lastText, rawText, validationOptions, sanitizeOptions)
+            ? appendNewSentences(lastText, reviewedText ?? rawText, validationOptions, sanitizeOptions, isReviewed)
             : finalizeGeneratedText(rawText, targetChars, maxTargetBytes, mode, sanitizeOptions);
         if (mode === "letter") {
             text = finalizeGeneratedText(
@@ -1159,24 +1279,25 @@ export async function generateWithSilentValidation({
                 { bannedTerms, requiredTerms },
             );
         }
-        let validation = validateGeneratedText(text, validationOptions);
-        const eligibleForRepetitionCleanup = mode === "record"
-            && (validation.ok || hasOnlyNonBlockingGenerationIssues(validation.issues, mode));
-        const cleanedText = eligibleForRepetitionCleanup ? await removeRepeatedSentences(text, checkRepetition) : text;
-        let removedRepetition = false;
-        if (cleanedText !== text) {
-            // 활동마다 비슷한 틀로 쓴 문장이 지워져 필수 활동·성취 표현이 빠지면 지우지 않는다.
-            const cleanedValidation = validateGeneratedText(cleanedText, validationOptions);
-            if (cleanedValidation.ok || hasOnlyNonBlockingGenerationIssues(cleanedValidation.issues, mode)) {
-                text = cleanedText;
-                validation = cleanedValidation;
-                removedRepetition = true;
-            } else {
-                console.info("[반복 정리] 지우면 필수 내용이 빠져 지우지 않음");
-            }
+        let candidate = { ...await cleanRecordCandidate(text, validationOptions, checkRepetition), reviewed: isReviewed };
+        const normalizedBytes = isReviewed ? rememberReviewed(candidate) : 0;
+        let originalBytes = 0;
+        if (isReviewed && !shouldAppendLengthRepair && reviewedText !== text) {
+            const original = { ...await cleanRecordCandidate(reviewedText, validationOptions, checkRepetition), reviewed: true };
+            originalBytes = rememberReviewed(original);
+            if (originalBytes > normalizedBytes) candidate = original;
         }
+        if (requiresFactReview && !isReviewed) {
+            const issues = [...candidate.validation.issues];
+            addIssue(issues, "fact_review_unavailable");
+            candidate.validation = { ok: false, issues };
+        }
+        const { validation, removedRepetition } = candidate;
+        text = candidate.text;
         console.info(`[생성 검증] 시도=${attempt + 1} 원문=${getUtf8ByteLength(rawText)}byte 최종=${getUtf8ByteLength(text)}byte 검증=${validation.ok ? "통과" : "재시도"} 문제=${validation.issues.map((issue) => issue.code).join(",") || "없음"}`);
-        const candidate = { text, validation };
+        if (requiresFactReview) {
+            console.info(`[사실 후보] 시도=${attempt + 1} 정리한원문=${originalBytes}byte 정리한본문=${normalizedBytes}byte 최장=${getUtf8ByteLength(longestReviewed?.text)}byte`);
+        }
         if (hasOnlyNonBlockingGenerationIssues(validation.issues, mode)
             && (!lengthOnlyBest || getUtf8ByteLength(text) > getUtf8ByteLength(lengthOnlyBest.text))) {
             lengthOnlyBest = candidate;
@@ -1186,6 +1307,7 @@ export async function generateWithSilentValidation({
         }
 
         if (validation.ok) {
+            if (longestReviewed) return getReviewedResult(longestReviewed, attempt + 1);
             return {
                 text,
                 attempts: attempt + 1,
@@ -1196,6 +1318,7 @@ export async function generateWithSilentValidation({
 
         if (removedRepetition && attempt === maxRepairAttempts && !acceptLengthOnlyResult
             && hasOnlyNonBlockingGenerationIssues(validation.issues, mode)) {
+            if (longestReviewed) return getReviewedResult(longestReviewed, attempt + 1);
             // 마지막 시도에서 지워 짧아졌으면, 앞에서 얻은 길이 미달뿐인 더 긴 결과와 비교해 긴 쪽을 쓴다.
             const best = lengthOnlyBest && getUtf8ByteLength(lengthOnlyBest.text) > getUtf8ByteLength(text) ? lengthOnlyBest : candidate;
             return {
@@ -1208,6 +1331,7 @@ export async function generateWithSilentValidation({
         }
 
         if (acceptLengthOnlyResult && hasOnlyNonBlockingGenerationIssues(validation.issues, mode)) {
+            if (longestReviewed) return getReviewedResult(longestReviewed, attempt + 1);
             return {
                 text,
                 attempts: attempt + 1,
@@ -1217,15 +1341,27 @@ export async function generateWithSilentValidation({
             };
         }
 
-        const nextCandidate = shouldAppendLengthRepair ? bestCandidate ?? candidate : candidate;
+        const nextCandidate = longestReviewed ?? (shouldAppendLengthRepair ? bestCandidate ?? candidate : candidate);
         lastText = nextCandidate.text;
         lastValidation = nextCandidate.validation;
+        lastReviewed = nextCandidate.reviewed;
         if (attempt === maxRepairAttempts) break;
+        let missingLayers;
+        if (strictFacts && mode === "record" && preserveTextOnLengthRepair && hasOnlyLengthShortfall(lastValidation.issues)) {
+            if (lastLayerCheck?.text !== lastText) {
+                const sourceFacts = redactForbiddenTerms(lengthRepairFacts, privateTerms).trim();
+                lastLayerCheck = { text: lastText, missingLayers: await checkMissingLayers(lastText, sourceFacts, checkRepetition) };
+            }
+            missingLayers = lastLayerCheck.missingLayers;
+            console.info(`[층 확인] 빠진층=${missingLayers?.length ?? "확인 실패"}`);
+            if (!missingLayers?.length) return getReviewedResult(nextCandidate, attempt + 1);
+        }
         nextPrompt = buildRepairPrompt({
             text: lastText,
             issues: lastValidation.issues,
             sourcePrompt: prompt,
             lengthRepairFacts,
+            missingLayers,
             maxTargetBytes,
             minTargetBytes,
             minTargetChars: effectiveMinTargetChars,
@@ -1242,6 +1378,9 @@ export async function generateWithSilentValidation({
             privateTerms,
         });
     }
+
+    if (longestReviewed) return getReviewedResult(longestReviewed, maxRepairAttempts + 1);
+    if (requiresFactReview) throw new Error("사실 대조와 검증을 통과한 본문을 만들지 못했습니다. 입력 내용을 확인해 주세요.");
 
     const sanitized = finalizeGeneratedText(
         repairLetterText(

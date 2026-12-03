@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { generateWithSilentValidation } from "../utils/generationHarness.js";
 import { getUtf8ByteLength } from "../utils/textProcessor.js";
-import { parseRepetitionPairs, describeRepetitionPairs } from "../utils/repetitionJudge.js";
+import { parseRepetitionPairs, describeRepetitionPairs, getLayerKeywords, parseMissingLayers } from "../utils/repetitionJudge.js";
 import { POST } from "../app/api/repetition-check/route.js";
 
 const DRAFT = "열의 이동 실험에서 온도 변화를 기록함. 온도계 눈금을 일정한 간격으로 읽어 수치를 적음. 측정값을 선그래프로 나타내고 두 물질을 비교함. 측정한 온도를 그래프로 옮겨 두 물질의 변화를 견주어 봄.";
@@ -14,6 +14,21 @@ test("judge pairs are parsed, ordered and bounded to the sentence count", () => 
     assert.deepEqual(parseRepetitionPairs("반복 없음", 4), []);
     const sentences = DRAFT.split(/(?<=\.)\s+/);
     assert.match(describeRepetitionPairs([[3, 4]], sentences), /^4번째 문장 '측정한 온도를 그래프로.*3번째 문장과 같은 내용을 되풀이함$/);
+});
+
+test("the layer judge distinguishes completeness from an invalid result", () => {
+    const keywords = getLayerKeywords("활동1 영수증 날짜별 정리 (성취도 B)\n친구 고민 듣기, 학급 청소");
+    assert.deepEqual(keywords, ["영수증 날짜별 정리", "친구 고민 듣기", "학급 청소"]);
+    const coverage = [
+        { keyword: 1, action: 1, attitude: 1, meaning: 0 },
+        { keyword: 2, action: 2, attitude: 2, meaning: 3 },
+        { keyword: 3, action: 0, attitude: 0, meaning: 0 },
+    ];
+    assert.deepEqual(parseMissingLayers(JSON.stringify({ coverage }), keywords, 3),
+        [{ keyword: "영수증 날짜별 정리", layer: "meaning" }]);
+    assert.deepEqual(parseMissingLayers(JSON.stringify({ coverage: [{ ...coverage[0], meaning: 1 }] }), keywords.slice(0, 1), 3), []);
+    assert.equal(parseMissingLayers('{"coverage":[]}', keywords, 3), null);
+    assert.equal(parseMissingLayers(JSON.stringify({ coverage }), keywords, 2), null);
 });
 
 test("a paraphrased sentence found by the judge is removed without regenerating", async () => {
@@ -175,6 +190,23 @@ test("record pages pass the repetition judge into generation", () => {
     }
     const letter = readFileSync(new URL("../app/letter/page.js", import.meta.url), "utf8");
     assert.doesNotMatch(letter, /checkRepetition/);
+});
+
+test("layer coverage can be checked for a single sentence", async (t) => {
+    const originalKey = process.env.UPSTAGE_API_KEY;
+    process.env.UPSTAGE_API_KEY = "upstage-test-key";
+    t.after(() => {
+        if (originalKey === undefined) delete process.env.UPSTAGE_API_KEY; else process.env.UPSTAGE_API_KEY = originalKey;
+    });
+    const upstream = t.mock.method(globalThis, "fetch", async () =>
+        Response.json({ choices: [{ message: { content: '{"coverage":[{"keyword":1,"action":1,"attitude":1,"meaning":0}]}' } }] }));
+    const response = await POST(new Request("http://localhost/api/repetition-check", {
+        method: "POST",
+        body: JSON.stringify({ text: "영수증을 정리하는 성실함을 보임.", sourceFacts: "영수증 정리" }),
+    }));
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { missingLayers: [{ keyword: "영수증 정리", layer: "meaning" }] });
+    assert.equal(upstream.mock.callCount(), 1);
 });
 
 test("record pages redact forbidden terms from inputs that bypass the shared prompt harness", () => {

@@ -65,8 +65,9 @@ export default function ClubPage() {
     } = useOpenAIKey();
     const isNvidiaSelected = isNvidiaModel(selectedModel);
     const isUpstageSelected = isUpstageModel(selectedModel);
-    // '입력한 활동만으로 작성' + Solar Pro 4/Mini: 짧아도 덧붙이지 않고 생성 뒤 입력 사실과 대조함
+    // '입력한 활동만으로 작성' + Solar Pro 4/Mini: 초안과 보정 문장을 각각 입력 사실과 대조함
     const strictFactMode = useStrictFacts && isFactCheckedUpstageModel(selectedModel);
+    const maxRepairAttempts = isUpstageSelected && !strictFactMode ? 4 : 2;
     const isLocalFallbackEligible = !isNvidiaSelected && !isUpstageSelected && !appliedOpenAIKey;
     const generationStatusText = "AI로 생성 중...";
 
@@ -392,14 +393,14 @@ ${highSchoolQualityText}
 1. '학생은', 'OO는' 등 주어를 사용하지 않고, 활동 내용부터 바로 서술
 2. [절대금지] 동아리명을 출력에 절대 포함하지 않음 (예: "~동아리에서", "~반에서" 등 금지)
 3. [절대금지] 과거형 표현 금지 (~했음, ~였음, ~되었음, ~하였음, ~보였음). 반드시 현재형 명사 종결어미(~함, ~보임, ~드러남, ~임, ~음)만 사용
-4. 구체적인 활동 과정, 노력, 태도 변화를 중심으로 과정 중심 서술
+4. ${useStrictFacts ? "입력된 활동과 그 행동에서 드러난 역량·태도를 구체적으로 서술" : "구체적인 활동 과정, 노력, 태도 변화를 중심으로 과정 중심 서술"}
 5. 줄바꿈 없이 하나의 문단으로 작성
 6. 입력된 ${totalActivities}개 활동 내용을 모두 빠짐없이 서술하고, 입력에 없는 사건/실험 결과/도서명 등을 추가하지 않음
 7. 첫 문장은 반드시 위 <활동 내용>의 활동1 공통 활동으로 시작하고, [이 학생의 개별 활동 내용]이나 검색 보강 자료를 첫 활동처럼 앞세우지 않음
 8. 활동1의 핵심 소재는 유지하되 활동명을 그대로 베껴 시작하지 않음. 특히 "과학 실험 보고서 작성에서"처럼 고정된 명사구로 시작하지 말고, 첫 문장 시작 방식과 예시 표현을 그대로 복사하지 말고 입력 활동에 맞춰 새 문장으로 다양하게 변주함
 9. 소논문, 특정 성명, 기관명, 상호명은 기재하지 않음
-10. 마지막 문장도 반드시 구체적인 활동 내용 서술로 끝냄
-11. '이러한', '이를 통해', '이와 같이', '앞으로', '향후', '결과적으로', '종합적으로', '마지막으로', '끝으로', '마무리하며', '덧붙여', '추가로'로 시작하는 요약/정리/마무리 문장 대신, 활동의 세부 과정이나 협력 모습을 추가 서술
+10. ${useStrictFacts ? "마지막 문장도 입력 활동에 연결된 의미나 성장 가능성을 구체적으로 서술함" : "마지막 문장도 반드시 구체적인 활동 내용 서술로 끝냄"}
+11. '이러한', '이를 통해', '이와 같이', '앞으로', '향후', '결과적으로', '종합적으로', '마지막으로', '끝으로', '마무리하며', '덧붙여', '추가로'로 시작하는 요약/정리/마무리 문장 대신, ${useStrictFacts ? "입력 활동에 근거한 역량이나 그 활동의 의미를 서술" : "활동의 세부 과정이나 협력 모습을 추가 서술"}
 
 ${lengthInstruction}
 
@@ -549,14 +550,15 @@ ${lengthInstruction}
                 })
                 : await generateWithSilentValidation({
                     prompt,
-                    acceptLengthOnlyResult: !isUpstageSelected || strictFactMode,
-                    preserveTextOnLengthRepair: isUpstageSelected && !strictFactMode,
+                    acceptLengthOnlyResult: !isUpstageSelected,
+                    preserveTextOnLengthRepair: isUpstageSelected,
                     preferBestCandidateOnFailure: isUpstageSelected,
                     stripExpandedGradeLabels: isUpstageSelected,
                     ...validationOptions,
-                    maxRepairAttempts: isUpstageSelected ? 4 : 2,
+                    maxRepairAttempts,
                     generateOnce: (nextPrompt, { attempt, previousValidation }) => runGenerationWithProgress({
                     attempt,
+                    maxRepairAttempts: isUpstageSelected ? maxRepairAttempts : undefined,
                     previousValidation,
                     provider: getGenerationProvider({ isNvidiaSelected, isUpstageSelected, hasOpenAIKey: Boolean(appliedOpenAIKey) }),
                     setProgress: (message) => updateStudent(student.id, "progress", message),

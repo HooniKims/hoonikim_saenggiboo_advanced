@@ -51,8 +51,9 @@ export default function BehaviorPage() {
     } = useOpenAIKey();
     const isNvidiaSelected = isNvidiaModel(selectedModel);
     const isUpstageSelected = isUpstageModel(selectedModel);
-    // '입력한 활동만으로 작성' + Solar Pro 4/Mini: 짧아도 덧붙이지 않고 생성 뒤 입력 사실과 대조함
+    // '입력한 활동만으로 작성' + Solar Pro 4/Mini: 초안과 보정 문장을 각각 입력 사실과 대조함
     const strictFactMode = useStrictFacts && isFactCheckedUpstageModel(selectedModel);
+    const maxRepairAttempts = isUpstageSelected && !strictFactMode ? 4 : 2;
     const isLocalFallbackEligible = !isNvidiaSelected && !isUpstageSelected && !appliedOpenAIKey;
     const generationStatusText = "AI로 생성 중...";
 
@@ -238,10 +239,11 @@ ${highSchoolQualityText}
 
 <작성 규칙>
 1. '학생은', 'OO는' 등 주어를 사용하지 않고, 행동 특성과 에피소드부터 바로 서술
-2. 배려, 나눔, 협력, 타인 존중, 갈등 관리 등 인성 요소와 잠재력을 구체적 사례 중심으로 서술
-3. 단순 나열을 피하고, 일년 동안의 긍정적인 변화와 성장을 보여줄 것
-4. 부정적으로 보일 수 있는 특성도 반드시 긍정적이고 발전 가능성이 느껴지는 표현으로 전환 
-   (예: 내성적→신중함, 느림→꼼꼼함, 말수적음→경청함, 등)
+2. ${useStrictFacts ? "입력된 행동에서 드러나는 인성 요소와 잠재력을 서술" : "배려, 나눔, 협력, 타인 존중, 갈등 관리 등 인성 요소와 잠재력을 구체적 사례 중심으로 서술"}
+3. ${useStrictFacts ? "단순 나열을 피하고, 행동이 학교생활에서 갖는 의미나 성장 가능성을 서술" : "단순 나열을 피하고, 일년 동안의 긍정적인 변화와 성장을 보여줄 것"}
+4. ${useStrictFacts
+        ? "관찰 기록에 변화가 있으면 전후 행동과 시기를 그대로 쓰고, 그 의미는 발전 가능성으로 해석함"
+        : "부정적으로 보일 수 있는 특성도 반드시 긍정적이고 발전 가능성이 느껴지는 표현으로 전환 \n   (예: 내성적→신중함, 느림→꼼꼼함, 말수적음→경청함, 등)"}
 5. 어떠한 경우에도 부정적 표현("~하지만", "~임에도", "부족하다" 등)은 사용하지 않음
 6. 특정 성명, 기관명, 상호명 등은 기재하지 않음
 7. 줄바꿈 없이 하나의 문단으로 작성
@@ -263,10 +265,10 @@ ${lengthInstruction}
         const forbiddenTerms = [student.name];
         const privateTerms = [student.name];
         const generationInstructions = redactForbiddenTerms(additionalInstructions, privateTerms);
-        // For behavior, we allow generation even if observation is empty (using default prompt)
-        // But let's require at least some input if the user wants specific results.
-        // However, to be consistent with "AI generation", we can generate generic good behavior if empty.
-        // Let's stick to the prompt logic which handles empty observation.
+        if (useStrictFacts && !redactForbiddenTerms(student.observation, privateTerms).trim()) {
+            alert(`학생 ${student.id}의 행동 관찰 내용을 입력해 주세요.`);
+            return;
+        }
 
         const { targetBytes, targetChars, minTargetBytes } = getBehaviorLengthTargets(textLength, manualLength);
 
@@ -326,14 +328,15 @@ ${lengthInstruction}
                 })
                 : await generateWithSilentValidation({
                     prompt,
-                    acceptLengthOnlyResult: !isUpstageSelected || strictFactMode,
-                    preserveTextOnLengthRepair: isUpstageSelected && !strictFactMode,
+                    acceptLengthOnlyResult: !isUpstageSelected,
+                    preserveTextOnLengthRepair: isUpstageSelected,
                     preferBestCandidateOnFailure: isUpstageSelected,
                     stripExpandedGradeLabels: isUpstageSelected,
                     ...validationOptions,
-                    maxRepairAttempts: isUpstageSelected ? 4 : 2,
+                    maxRepairAttempts,
                     generateOnce: (nextPrompt, { attempt, previousValidation }) => runGenerationWithProgress({
                     attempt,
+                    maxRepairAttempts: isUpstageSelected ? maxRepairAttempts : undefined,
                     previousValidation,
                     provider: getGenerationProvider({ isNvidiaSelected, isUpstageSelected, hasOpenAIKey: Boolean(appliedOpenAIKey) }),
                     setProgress: (message) => updateStudent(student.id, "progress", message),
